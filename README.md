@@ -1,6 +1,6 @@
 # Agentiqa — End-to-End Agentic QA in CI
 
-Run your saved [Agentiqa](https://agentiqa.com) test plans in CI — nightly, on a release branch, or on demand — and gate the job on the result.
+Run your saved [Agentiqa](https://agentiqa.com?utm_source=github&utm_medium=readme&utm_campaign=qa-action) test plans in CI — nightly, on a release branch, or on demand — and gate the job on the result.
 
 Agentiqa is AI-powered QA: an LLM agent drives a real browser through your saved test plans (explore / agent-based end-to-end flows you author in the app), discovers regressions, and reports what it found. This action is a thin, **versioned invocation contract** around the published [`agentiqa`](https://www.npmjs.com/package/agentiqa) npm CLI (`npx agentiqa@latest run --engine ...`). It runs your project's plans against your deployed app, captures a machine-readable JSON envelope, always uploads artifacts (screenshots, video, `result.json`), and fails the job per a configurable exit-code policy.
 
@@ -16,7 +16,7 @@ That runs **all** plans in the service key's project on Agentiqa Cloud and fails
 
 ## Prerequisites
 
-1. An **Agentiqa account** (sign up at [agentiqa.com](https://agentiqa.com)).
+1. An **Agentiqa account** (sign up at [agentiqa.com](https://agentiqa.com?utm_source=github&utm_medium=readme&utm_campaign=qa-action)).
 2. A **project with at least one saved test plan.** Plans are authored in the Agentiqa web or desktop app, not in this action — the action only *runs* plans that already exist in the project. A run that executes zero plans is treated as a configuration error, not a pass.
 3. A **CLI service key** for that project, stored as a **repository secret.** Mint one in the web app: **Project Settings → CLI Service Keys → Create Key**, and copy the raw `sk_...` value immediately (it is shown once). Add it under **Settings → Secrets and variables → Actions** — the examples below assume the name `AGENTIQA_SERVICE_KEY`. The key is project-scoped: the action runs that project's plans. Never inline the key; always pass it from a secret.
 
