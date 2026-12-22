@@ -123,8 +123,9 @@ inputs:
       With repeat 2 or more: the share of a plan's repetitions that must pass,
       greater than 0 and at most 1 (for example 0.8). Empty means 1: every
       repetition must pass. A plan whose repetitions could not decide it,
-      because one did not complete, is exit 3 (outcome infra-error): the
-      default fail-on does not fail the job on it, fail-on: any does.
+      because one did not complete, is exit 3 (outcome infra-error), which
+      fails the job under the default fail-on, as every agent run that did
+      not complete does.
     required: false
     default: ''
   require-confirmed:
@@ -161,6 +162,8 @@ inputs:
                         verdict (a persistent engine disconnect, or the blocked cascade of one) —
                         so a transient WS drop no longer reads as a red plan-failure. Read the
                         `outcome` step output to gate more strictly (fail-on: any).
+                        With agent-config, exit 3 fails the job too: an agent project runs on
+                        this runner, and a run that did not complete did not test the agent.
         any           - fail on any nonzero exit. Use for release gates.
     required: false
     default: 'plan-failure'
@@ -1514,6 +1517,7 @@ runs:
         EXIT_CODE: ${{ steps.run.outputs.exit-code }}
         FAIL_ON: ${{ inputs.fail-on }}
         JSON_PATH: ${{ steps.run.outputs.json-path }}
+        AGENT_CONFIG: ${{ inputs.agent-config }}
       run: |
         set -euo pipefail
 
@@ -1532,7 +1536,8 @@ runs:
         #   plan-failure -> fails on plan-failure, needs-review AND config-error
         #                   (permanent problems must fail loudly, and a run that
         #                   needs review is not a pass); swallows ONLY the
-        #                   retryable infra-error bucket (exit 3).
+        #                   retryable infra-error bucket (exit 3), and only for
+        #                   a web run: with agent-config it fails on that too.
         #   any          -> fails on any nonzero outcome.
         case "$OUTCOME" in
           passed)
@@ -1594,6 +1599,18 @@ runs:
           infra-error)
             if [ "$FAIL_ON" = "any" ]; then
               echo "::error::Infra/runtime error (cli exit ${EXIT_CODE})."
+              exit 1
+            fi
+            # An agent project runs on this runner. There is no hosted engine
+            # whose outage the next run clears, and what usually keeps an agent
+            # run from completing stays until someone fixes it: the reset
+            # command fails, the agent cannot be started, the config is away
+            # from the agent. The default policy passing it made a job green
+            # whose agent was never tested (measured 2026-12-22: the reset
+            # command exited 1, the job was green). So with agent-config the
+            # default policy fails the job; fail-on: never stays report-only.
+            if [ -n "${AGENT_CONFIG:-}" ] && [ "$FAIL_ON" = "plan-failure" ]; then
+              echo "::error::The agent run did not complete (cli exit ${EXIT_CODE}), so it did not test the agent: not a pass. The log of the run step says which plan did not start or did not finish, and why. For an agent project the default fail-on fails the job on this; fail-on: never does not."
               exit 1
             fi
             echo "::warning::Retryable infra error (cli exit ${EXIT_CODE}); fail-on=${FAIL_ON} does not gate on it. Inspect the outcome output / artifacts."
