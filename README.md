@@ -68,6 +68,11 @@ A nightly `schedule` (plus `workflow_dispatch` for on-demand runs) is the intend
 | `plan-id`          | no                          | `''`                              | Run a single plan by id (`tplan_...`). Overrides `label-ids`.                                                |
 | `label-ids`        | no                          | `''`                              | Comma-separated label ids — run all plans tagged with any of them.                                          |
 | `mode`             | no                          | `sequential`                      | `sequential` or `parallel`.                                                                                  |
+| `agent-config`           | no                          | `''`                              | For an agent project: the path to the agent's config (`.agentiqa/agent.json`). Makes this an agent run, on this runner (see [Agent projects](#agent-projects)).                          |
+| `agent-trust`            | no                          | `true`                            | With `agent-config`: approve the config on this runner before the run (`agentiqa agent trust --yes`). `false` leaves the approval to the runner.                                         |
+| `repeat`                 | no                          | `''`                              | With `agent-config`: run each plan up to this many times, 1 to 20 (`--repeat`).                                                                                                          |
+| `pass-rate`              | no                          | `''` (all must pass)              | With `repeat` 2 or more: the share of a plan's repetitions that must pass (`--pass-rate`).                                                                                               |
+| `require-confirmed`      | no                          | `false`                           | With `agent-config`: `true` counts a run as passed only when an observation confirmed every check (`--require-confirmed`); otherwise the outcome is `needs-review`.                      |
 | `cli-version`      | no                          | `latest`                          | Agentiqa CLI version: npm dist-tag (`latest`, `staging`) or exact semver (e.g. `1.4.2`).                     |
 | `artifacts-dir`    | no                          | `agentiqa-artifacts`              | Directory (relative to the workspace) for artifacts + the JSON envelope.                                     |
 | `fail-on`          | no                          | `plan-failure`                    | Gating policy: `never` / `plan-failure` / `any` (see below).                                                 |
@@ -221,6 +226,46 @@ repository and checks itself out passes every line, so keep the nightly in the a
 
 The recipe (the lines to add to your nightly, how to start the check):
 [docs.agentiqa.com/docs/qa-review#before-the-first-night](https://docs.agentiqa.com/docs/qa-review#before-the-first-night).
+
+## Agent projects
+
+A project that tests an agent with no web page (`agentiqa agent connect`) runs on the runner where the agent is. The hosted engine does not run it, and the CLI refuses `--engine` for it. Set `agent-config` to the path of the agent's config:
+
+```yaml
+jobs:
+  agent-gate:
+    runs-on: ubuntu-latest
+    env:
+      MY_AGENT_API_KEY: ${{ secrets.MY_AGENT_API_KEY }} # what your agent needs
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci # install the agent
+      - uses: Agentiqa/qa-action@v1
+        with:
+          service-key: ${{ secrets.AGENTIQA_SERVICE_KEY }}
+          agent-config: ci/agent.json
+          repeat: 5
+          pass-rate: 0.8
+          require-confirmed: true
+```
+
+With `agent-config` the action:
+
+1. checks the inputs: the file must exist, and `engine-url` and `mode: parallel` are configuration errors;
+2. approves the config on the runner, `agentiqa agent trust --yes --agent-config <path>`, unless `agent-trust: false`. An approval is kept per machine and per user, so a fresh runner has none;
+3. runs `agentiqa run --agent-config <path>` with no `--engine`: the embedded engine on the runner, with Agentiqa's managed model access and the same service key. Plans run one at a time.
+
+The `.agentiqa/agent.json` that `agent connect` wrote is git-ignored: commit a copy for CI or write it in an earlier step. Its watch paths resolve against the file's own directory, and the command runs there. The agent receives the job's environment variables without Agentiqa's own keys, so set what it needs in the job's `env`.
+
+`repeat` and `pass-rate` decide a plan from several runs. A plan that was not decided, because a repetition did not complete, is exit 3 (`infra-error`): the default `fail-on` does not fail the job on it, `fail-on: any` does.
+
+`require-confirmed: true` is for a gate. It needs an Agentiqa CLI that has `--require-confirmed`: when the resolved `cli-version` does not, the action stops with a configuration error and says so. Without it a run that ended passed with a check no observation confirmed, or a plan with no check, exits 0. With it that run is `needs-review`, which fails the job under the default `fail-on`. The run itself is stored as it was graded.
+
+The QA review does not read agent projects yet: with `agent-config`, `review: true` is skipped with a warning, and the run and its gate are not affected.
+
+Without `agent-config`, a service key of an agent project ends in `config-error` (`agent_target_unsupported`), and the gate says to set the input.
+
+Guide: [Agent projects](https://docs.agentiqa.com/docs/guides/agent-projects?utm_source=github&utm_medium=readme&utm_campaign=qa-action).
 
 ## Reproducibility and version attribution
 

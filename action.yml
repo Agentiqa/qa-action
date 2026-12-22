@@ -15,6 +15,14 @@
 # against the caller's checkout (full history). Advisory only: it never changes
 # the run outcome or the gate.
 #
+# Agent projects (`agent-config: <path>`): a project that tests an agent with no
+# web page runs on the runner where the agent is, never on the hosted engine:
+#   npx agentiqa@<cli-version> agent trust --yes --agent-config <path>
+#   AGENTIQA_SERVICE_KEY=... npx agentiqa@<cli-version> run --agent-config <path> [selectors] [--repeat <n> --pass-rate <r>] [--require-confirmed]
+# No --engine (the CLI refuses it for an agent project). The QA review does not
+# read agent projects yet, so `review: true` is skipped for such a run.
+# Guide: https://docs.agentiqa.com/docs/guides/agent-projects
+#
 # Review-only (`review-only: true`, for a run started by hand before the first
 # night): no plan runs. The review step checks the review setup (one line per
 # prerequisite, each with the workflow line that fixes it), then reviews an
@@ -79,6 +87,56 @@ inputs:
     description: 'Execution order for the selected plans: sequential | parallel.'
     required: false
     default: 'sequential'
+  agent-config:
+    description: >-
+      For an agent project (one that tests an agent with no web page): the path
+      to the agent's config, the .agentiqa/agent.json that `agentiqa agent
+      connect` wrote, relative to the workspace. Setting it makes this an agent
+      run: the plans run on this runner, where the agent is, one at a time,
+      with Agentiqa's managed model access and the same service key. The hosted
+      engine does not run agent projects, so engine-url and mode: parallel are
+      configuration errors here. That file is git-ignored by default: commit a
+      copy for CI, or write it in an earlier step. The job must be able to run
+      the agent's command: install the agent and set what it needs in the job's
+      env before this step. Leave empty for a web project.
+    required: false
+    default: ''
+  agent-trust:
+    description: >-
+      With agent-config: true (the default) approves the config on this runner
+      before the run (`agentiqa agent trust --yes`); a fresh runner always
+      needs that. Set false on a runner that keeps an approval a person made:
+      a config or a command file that changed since then stops the run
+      (outcome config-error) instead of being approved by the job.
+    required: false
+    default: 'true'
+  repeat:
+    description: >-
+      With agent-config: run each selected plan up to this many times (1 to
+      20), one run after another, because one passed run of an agent says
+      little. The plan passes when the share of its repetitions set by
+      pass-rate passes. Empty runs each plan once.
+    required: false
+    default: ''
+  pass-rate:
+    description: >-
+      With repeat 2 or more: the share of a plan's repetitions that must pass,
+      greater than 0 and at most 1 (for example 0.8). Empty means 1: every
+      repetition must pass. A plan whose repetitions could not decide it,
+      because one did not complete, is exit 3 (outcome infra-error): the
+      default fail-on does not fail the job on it, fail-on: any does.
+    required: false
+    default: ''
+  require-confirmed:
+    description: >-
+      With agent-config: true counts a run as passed only when an observation
+      confirmed every one of its checks. A run that ended passed with a check
+      not confirmed, or whose plan has no check, is then outcome needs-review,
+      which fails the job under the default fail-on. The run itself is stored
+      as it was graded. false (the default) leaves such a run passed, with its
+      warning in the log.
+    required: false
+    default: 'false'
   cli-version:
     description: >-
       Version of the Agentiqa CLI to run: an npm dist-tag (latest, staging) or
@@ -357,6 +415,11 @@ runs:
         RUN_MODE: ${{ inputs.mode }}
         ARTIFACTS_DIR: ${{ inputs.artifacts-dir }}
         INPUT_ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        AGENT_CONFIG: ${{ inputs.agent-config }}
+        AGENT_TRUST: ${{ inputs.agent-trust }}
+        REPEAT: ${{ inputs.repeat }}
+        PASS_RATE: ${{ inputs.pass-rate }}
+        REQUIRE_CONFIRMED: ${{ inputs.require-confirmed }}
         DEFAULT_CLOUD_ENGINE_URL: 'https://engine.agentiqa.com'
       run: |
         set -uo pipefail
@@ -407,6 +470,47 @@ runs:
           fi
         fi
 
+        # An agent project (agent-config set) runs on this runner, where the
+        # agent is: the hosted engine does not run it, and the CLI refuses
+        # --engine and --mode parallel for it. Each wrong combination is named
+        # here, before anything runs, with the workflow line that fixes it.
+        AGENT_CONFIG="${AGENT_CONFIG:-}"
+        AGENT_TRUST="${AGENT_TRUST:-true}"
+        REPEAT="${REPEAT:-}"
+        PASS_RATE="${PASS_RATE:-}"
+        REQUIRE_CONFIRMED="${REQUIRE_CONFIRMED:-false}"
+        agent_run=""
+        AGENT_CONFIG_ABS=""
+        if [ -n "$AGENT_CONFIG" ]; then
+          agent_run="1"
+          if [ ! -f "$AGENT_CONFIG" ]; then
+            fail_config "agent-config '${AGENT_CONFIG}' is not a file in the workspace. The .agentiqa/agent.json that 'agentiqa agent connect' wrote is git-ignored: commit a copy for CI, or write it in an earlier step."
+          fi
+          AGENT_CONFIG_ABS="$(cd "$(dirname "$AGENT_CONFIG")" && pwd)/$(basename "$AGENT_CONFIG")"
+          if [ -n "$ENGINE_URL" ]; then
+            fail_config "engine-url does not apply with agent-config: an agent project runs on this runner, not on a hosted engine. Remove engine-url."
+          fi
+          if [ "$RUN_MODE" = "parallel" ]; then
+            fail_config "mode: parallel does not apply with agent-config: an agent project runs its plans one at a time, so two plans never drive the same agent. Remove mode."
+          fi
+          case "$AGENT_TRUST" in
+            true|false|'') ;;
+            *) fail_config "Invalid agent-trust '${AGENT_TRUST}'. Expected true or false, lowercase." ;;
+          esac
+        else
+          if [ -n "$REPEAT" ] || [ -n "$PASS_RATE" ]; then
+            fail_config "repeat and pass-rate are for an agent project: set agent-config to the path of the agent's config, or remove them."
+          fi
+          if [ -n "$REQUIRE_CONFIRMED" ] && [ "$REQUIRE_CONFIRMED" != "false" ]; then
+            fail_config "require-confirmed is for an agent project: set agent-config to the path of the agent's config, or remove it."
+          fi
+        fi
+        # A gate input that is neither true nor false must not pass for false.
+        case "$REQUIRE_CONFIRMED" in
+          true|false|'') ;;
+          *) fail_config "Invalid require-confirmed '${REQUIRE_CONFIRMED}'. Expected true or false, lowercase." ;;
+        esac
+
         # Resolve artifacts dir to an absolute path and the JSON envelope target.
         mkdir -p "$ARTIFACTS_DIR"
         ARTIFACTS_ABS="$(cd "$ARTIFACTS_DIR" && pwd)"
@@ -420,9 +524,12 @@ runs:
         fi
 
         # Build the argv. Cloud runtime adds --engine <url>; the in-process
-        # runtime runs the engine locally. plan-id wins over label-ids.
+        # runtime runs the engine locally, and so does an agent run, whatever
+        # the runtime. plan-id wins over label-ids.
         args=(run --artifacts-dir "$ARTIFACTS_ABS")
-        if [ "$RUNTIME" = "cloud" ]; then
+        if [ -n "$agent_run" ]; then
+          args+=(--agent-config "$AGENT_CONFIG_ABS")
+        elif [ "$RUNTIME" = "cloud" ]; then
           args+=(--engine "${ENGINE_URL:-$DEFAULT_CLOUD_ENGINE_URL}")
         fi
         if [ -n "$PLAN_ID" ]; then
@@ -432,6 +539,18 @@ runs:
         fi
         if [ "$RUN_MODE" = "parallel" ]; then
           args+=(--mode parallel)
+        fi
+        # Agent runs only (refused above without agent-config). The CLI checks
+        # the values: a repeat outside 1 to 20 or a pass-rate outside its range
+        # is its usage error, exit 2, and nothing runs.
+        if [ -n "$REPEAT" ]; then
+          args+=(--repeat "$REPEAT")
+        fi
+        if [ -n "$PASS_RATE" ]; then
+          args+=(--pass-rate "$PASS_RATE")
+        fi
+        if [ "$REQUIRE_CONFIRMED" = "true" ]; then
+          args+=(--require-confirmed)
         fi
         # `share-links` is a retired no-op (#1803): public per-run links no
         # longer exist, so nothing is forwarded to the CLI. The input stays
@@ -449,6 +568,36 @@ runs:
           CLI_RESOLVED_VERSION=""
         fi
         echo "Resolved Agentiqa CLI: ${CLI_RESOLVED_VERSION:-unknown} (requested spec: agentiqa@${CLI_VERSION})"
+
+        # require-confirmed is a gate, and the CLI accepts a flag it does not
+        # know without a word: a build from before --require-confirmed would
+        # run the plans, ignore it, and pass what the gate must not pass. So
+        # the build is asked first (its help goes to stderr), and one that
+        # does not list the flag is a config-error.
+        if [ "$REQUIRE_CONFIRMED" = "true" ]; then
+          cli_help="$(npx -y "agentiqa@${CLI_VERSION}" --help 2>&1 || true)"
+          case "$cli_help" in
+            *--require-confirmed*) ;;
+            *) fail_config "require-confirmed: true needs an Agentiqa CLI that has --require-confirmed, and agentiqa@${CLI_VERSION} (${CLI_RESOLVED_VERSION:-unknown version}) does not list it. Set cli-version to a newer build." ;;
+          esac
+        fi
+
+        # Agent run: approve the config on this runner first. An approval is
+        # kept per machine and per user, so a fresh runner has none and the run
+        # would stop at agent_config_not_approved. `--yes` prints neither the
+        # command's arguments nor the watched paths. Its output goes to the
+        # log as text (no AG_OUTPUT), never to the envelope file.
+        if [ -n "$agent_run" ] && [ "$AGENT_TRUST" != "false" ]; then
+          trust_args=(agent trust --yes --agent-config "$AGENT_CONFIG_ABS")
+          echo "Approving the agent config on this runner: npx -y agentiqa@${CLI_VERSION} agent trust --yes --agent-config ${AGENT_CONFIG}"
+          set +e
+          env -u AG_OUTPUT npx -y "agentiqa@${CLI_VERSION}" "${trust_args[@]}" 1>&2
+          trust_exit_code="$?"
+          set -e
+          if [ "$trust_exit_code" != "0" ]; then
+            fail_config "The agent config could not be approved on this runner ('agentiqa agent trust --yes' exited ${trust_exit_code}); the lines above say why. Nothing ran."
+          fi
+        fi
 
         echo "Running: npx -y agentiqa@${CLI_VERSION} ${args[*]}"
 
@@ -620,6 +769,7 @@ runs:
         REVIEW_ONLY: ${{ inputs.review-only }}
         REVIEW_BATCH: ${{ inputs.review-batch }}
         INPUT_ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        AGENT_CONFIG: ${{ inputs.agent-config }}
       run: |
         # No errexit (`shell: bash` starts with -e): a review that exits
         # nonzero is reported below, and every path ends in finish(), exit 0.
@@ -662,6 +812,14 @@ runs:
         }
         # An input value as a message may quote it: one line, bounded.
         shown() { printf '%s' "$1" | tr -d '\n\r' | cut -c1-80; }
+
+        # An agent project: the review reads pages, screenshots and a web
+        # app's repository, and none of that describes an agent run, so its
+        # cards would read like browser tests. It does not run until it reads
+        # what an agent run records.
+        if [ -n "${AGENT_CONFIG:-}" ]; then
+          not_started "the QA review does not read agent projects yet (agent-config is set). The run and its gate are not affected. Remove review: true from this job."
+        fi
         # A full or short sha, a tag or a ref -> the full commit sha the CLI
         # takes; empty when this checkout does not have it. A leading dash
         # (an option to git) or whitespace is never a commit.
@@ -1290,6 +1448,13 @@ runs:
           # is capped at 180 chars because the full context is one click away in
           # the run.
           reason_cell="–"
+          # A repeated plan (agent projects, `repeat`) that passed still says
+          # how many of its repetitions did: "4 of 5" is not "5 of 5".
+          if [ "$pout" = "passed" ] && [ -n "$psum" ] \
+             && [ "$(jq -r -s --argjson i "$i" '.[0].plans[$i].repeat | type' "$JSON_PATH" 2>/dev/null)" = "object" ]; then
+            short="$(printf '%s' "$psum" | tr '\n\r' '  ')"
+            reason_cell="$(printf '%s' "${short:0:180}" | sed 's/|/\\|/g')"
+          fi
           if [ "$pout" != "passed" ]; then
             reason="$psum"
             [ -z "$reason" ] && reason="Plan '${title}' outcome=${pout}"
@@ -1413,6 +1578,9 @@ runs:
                 ;;
               credits_exhausted)
                 echo "::error::This account's included Agentiqa usage and credit balance are used up (credits_exhausted, cli exit ${EXIT_CODE}). This is account state, not a workflow problem: re-running the job won't help. Upgrade the plan (or buy credits where your plan offers them) from the limit dialog in the Agentiqa web app, or wait for the next monthly window."
+                ;;
+              agent_target_unsupported)
+                echo "::error::This project tests an agent (agent_target_unsupported, cli exit ${EXIT_CODE}). An agent project runs on the runner where the agent is, not on the hosted engine: set the agent-config input to the path of the agent's config. See https://docs.agentiqa.com/docs/guides/agent-projects#running-in-ci"
                 ;;
               trial_limit|overage_required|overage_cap_reached|no_managed_entitlement|revoked)
                 echo "::error::Agentiqa account or plan limit (${err_code}, cli exit ${EXIT_CODE}) — account state, not a workflow problem; re-running the job won't help. The \"Agentiqa run error\" annotation has the details."
